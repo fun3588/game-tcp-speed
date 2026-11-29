@@ -280,13 +280,63 @@ static void UpdateConfigPort(const wchar_t* cfgPath, unsigned short newPort) {
     }
 }
 
+// 从 Sing-box config.json 里读出当前出站节点的 server / server_port。
+// 节点地址属于「本地部署细节」，不硬编码进源码：配置换节点后界面自动跟随。
+static bool ReadNodeEndpointFromConfig(char* hostOut, int hostCap, int* portOut) {
+    if (!hostOut || hostCap <= 1 || !portOut) return false;
+    hostOut[0] = 0;
+    *portOut = 0;
+
+    wchar_t exePath[MAX_PATH], cfgPath[MAX_PATH];
+    GetSingBoxPaths(exePath, cfgPath);
+
+    FILE* fp = _wfopen(cfgPath, L"rb");
+    if (!fp) return false;
+
+    std::string s;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) s.append(buf, n);
+    fclose(fp);
+
+    // 取第一个 "server" 字段（outbounds 数组第一项即当前节点）
+    size_t sp = s.find("\"server\"");
+    if (sp == std::string::npos) return false;
+    size_t colon = s.find(':', sp);
+    if (colon == std::string::npos) return false;
+    size_t q1 = s.find('"', colon);
+    if (q1 == std::string::npos) return false;
+    size_t q2 = s.find('"', q1 + 1);
+    if (q2 == std::string::npos) return false;
+    std::string host = s.substr(q1 + 1, q2 - q1 - 1);
+    if (host.empty() || host.size() >= (size_t)hostCap) return false;
+
+    size_t pp = s.find("\"server_port\"", q2);
+    if (pp == std::string::npos) return false;
+    size_t pcolon = s.find(':', pp);
+    if (pcolon == std::string::npos) return false;
+    int port = atoi(s.c_str() + pcolon + 1);
+    if (port <= 0 || port > 65535) return false;
+
+    strncpy(hostOut, host.c_str(), hostCap - 1);
+    hostOut[hostCap - 1] = 0;
+    *portOut = port;
+    return true;
+}
+
 static void InitProbeTargets() {
     g_ProbeTargets.clear();
     g_ProbeTargets.push_back({ L"Firestorm 战网认证登录网关 (1119)", L"Battle.net Logon Gateway (1119)", "141.95.207.63", 1119, L"待检测", -1.0, false });
     g_ProbeTargets.push_back({ L"Firestorm 世界服务器 (8285)", L"EU World Realm Server (8285)", "141.95.207.63", 8285, L"待检测", -1.0, false });
     g_ProbeTargets.push_back({ L"Firestorm 世界服务器备用 (8286)", L"EU World Realm Server 2 (8286)", "141.95.207.63", 8286, L"待检测", -1.0, false });
     g_ProbeTargets.push_back({ L"Firestorm 官方 Web 门户 (443)", L"Official Web Portal (443)", "firestorm-servers.com", 443, L"待检测", -1.0, false });
-    g_ProbeTargets.push_back({ L"当前 AnyTLS 专线节点 (51.210.214.70)", L"Current AnyTLS Node (51.210.214.70)", "51.210.214.70", 2735, L"待检测", -1.0, true });
+    // 专线节点不写死：地址与端口从 Sing-box config.json 读取，未配置则不显示该项
+    char nodeHost[256] = { 0 };
+    int nodePort = 0;
+    if (ReadNodeEndpointFromConfig(nodeHost, sizeof(nodeHost), &nodePort)) {
+        g_ProbeTargets.push_back({ L"当前 AnyTLS 专线节点", L"Current AnyTLS Node",
+                                   nodeHost, nodePort, L"待检测", -1.0, true });
+    }
 }
 
 // ==================== 订阅持久化 ====================
@@ -454,7 +504,18 @@ static void ReloadNodeList() {
     SendMessageW(g_hComboNodes, CB_RESETCONTENT, 0, 0);
 
     // 节点名与面板订阅保持一致: <host>.AnyTLS.安全 (规范: https://ai.drx.ac.cn/anytls_hy2)
-    const wchar_t* nodeName = L(L"51.210.214.70.AnyTLS.安全", L"51.210.214.70.AnyTLS.Secure");
+    // host 从 config.json 读取，不硬编码节点地址
+    char host[256] = { 0 };
+    int port = 0;
+    if (!ReadNodeEndpointFromConfig(host, sizeof(host), &port)) {
+        SendMessageW(g_hComboNodes, CB_ADDSTRING, 0, (LPARAM)L"未配置节点 (no node configured)");
+        SendMessageW(g_hComboNodes, CB_SETCURSEL, 0, 0);
+        return;
+    }
+    wchar_t wHost[256] = { 0 };
+    MultiByteToWideChar(CP_UTF8, 0, host, -1, wHost, 256);
+    wchar_t nodeName[320];
+    _snwprintf(nodeName, 320, L"%ls.AnyTLS.安全", wHost);
     SendMessageW(g_hComboNodes, CB_ADDSTRING, 0, (LPARAM)nodeName);
     SendMessageW(g_hComboNodes, CB_SETCURSEL, 0, 0);
 }
@@ -1248,7 +1309,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
         SendMessageW(g_hLblSubPri, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
         g_Tab3Ctrls.push_back(g_hLblSubPri);
 
-        g_hEditSubPri = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"anytls://51.210.214.70:2735", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 125, y3 + 29, 360, 24, hWnd, (HMENU)ID_EDIT_SUB_PRI, g_hInstance, NULL);
+        g_hEditSubPri = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 125, y3 + 29, 360, 24, hWnd, (HMENU)ID_EDIT_SUB_PRI, g_hInstance, NULL);
         SendMessageW(g_hEditSubPri, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
         g_Tab3Ctrls.push_back(g_hEditSubPri);
 
@@ -1326,11 +1387,19 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
         }
 
         case ID_BTN_TEST_SPEED: {
+            // 目标节点从 config.json 读取；未配置则提示而不是硬编码某个地址
+            char nodeHost[256] = { 0 };
+            int nodePort = 0;
+            if (!ReadNodeEndpointFromConfig(nodeHost, sizeof(nodeHost), &nodePort)) {
+                AppendLog(L(L"× 未能从 config.json 读取节点地址，请先配置 Sing-box 出站。",
+                            L"× No node endpoint in config.json; configure the Sing-box outbound first."));
+                break;
+            }
             AppendLog(L(L"正在测试当前专线节点物理延迟...", L"Measuring node direct RTT..."));
-            double rtt = MeasureDirectRtt("51.210.214.70", 2735, 2500);
+            double rtt = MeasureDirectRtt(nodeHost, nodePort, 2500);
             if (rtt >= 0) {
-                wchar_t msg[128];
-                _snwprintf(msg, 128, L(L"√ 专线物理 RTT 延迟: %.1f ms", L"√ Node direct RTT: %.1f ms"), rtt);
+                wchar_t msg[192];
+                _snwprintf(msg, 192, L(L"√ 专线物理 RTT 延迟: %.1f ms", L"√ Node direct RTT: %.1f ms"), rtt);
                 AppendLog(msg);
             } else {
                 AppendLog(L(L"× 专线节点连接超时/阻断，请检查网络！", L"× Node connection timeout/blocked!"));

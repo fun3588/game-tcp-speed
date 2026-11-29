@@ -12,16 +12,16 @@
     }
   ],
   "outbounds": [
-    // 方案一：AnyTLS（当前专线；密码只写在本地 config.json，模板里留占位符）
+    // 方案一：AnyTLS（当前专线；地址、端口、密码都只写在本地 config.json，模板只留占位符）
     {
       "type": "anytls",
       "tag": "proxy-anytls",
-      "server": "51.210.214.70",
+      "server": "your-server.com",
       "server_port": 2735,
       "password": "<ANYTLS_PASSWORD>",
       "tls": {
         "enabled": true,
-        "server_name": "51.210.214.70",
+        "server_name": "your-server.com",
         "insecure": true
       }
     },
