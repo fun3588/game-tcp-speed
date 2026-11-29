@@ -31,11 +31,8 @@ if errorlevel 1 goto :fail
 
 rem Copy Sing-box payload by content: xcopy merges into the existing folder,
 rem so it never produces the nested Sing-box\Sing-box directory.
-xcopy "%ROOT%Sing-box\*" "%DIST%\Sing-box\" /E /I /Y /Q >nul
-if errorlevel 1 (
-    echo [FAILED] Copying Sing-box payload failed.
-    goto :fail
-)
+rem 仓库根目录的 Sing-box\ 是唯一一份，DIST 不再单独放副本（GUI 会向上一级查找）。
+if exist "%DIST%\Sing-box" rd /S /Q "%DIST%\Sing-box"
 
 rem Remove a stale legacy GUI binary if an old layout left one behind.
 if exist "%DIST%\launcher_gui.exe" del /Q "%DIST%\launcher_gui.exe"

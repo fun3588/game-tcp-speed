@@ -36,11 +36,6 @@ Sing-box/*.json.tmp
 
 # 本地 VPS 运维资产（含公网 IP 与凭据，禁止进入公开仓库）
 docs/VPS节点运维记录.md
-tools/fail2ban-jail.local
-tools/linux_audit.sh
-tools/linux_net_tune.sh
-tools/net_compare.py
-tools/nftables.conf
-tools/proxy_manager_ui.go
-tools/sshd-99-hardening.conf
-tools/traffic-guard.sh
+
+# 本地专线节点实测记录（含服务器 IP 与凭据线索，禁止入库）
+docs/local-node-anytls.md

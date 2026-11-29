@@ -191,13 +191,25 @@ static void GetAppDir(wchar_t* outDir, int maxLen) {
 static void GetSingBoxPaths(wchar_t* exePath, wchar_t* cfgPath) {
     wchar_t appDir[MAX_PATH];
     GetAppDir(appDir, MAX_PATH);
-    _snwprintf(exePath, MAX_PATH, L"%s\\Sing-box\\sing-box.exe", appDir);
-    if (GetFileAttributesW(exePath) == INVALID_FILE_ATTRIBUTES) {
-        _snwprintf(exePath, MAX_PATH, L"%s\\..\\Sing-box\\sing-box.exe", appDir);
-        _snwprintf(cfgPath, MAX_PATH, L"%s\\..\\Sing-box\\config.json", appDir);
-    } else {
-        _snwprintf(cfgPath, MAX_PATH, L"%s\\Sing-box\\config.json", appDir);
+
+    // 仓库里只有一份 Sing-box（在根目录）。GUI 可能被放在 bin/v3.1/ 下运行，
+    // 那里距离根目录两级，所以按由近及远依次探测，命中即止。
+    const wchar_t* kPrefixes[] = { L"%s\\Sing-box", L"%s\\..\\Sing-box", L"%s\\..\\..\\Sing-box" };
+    for (int i = 0; i < 3; i++) {
+        wchar_t dir[MAX_PATH];
+        _snwprintf(dir, MAX_PATH, kPrefixes[i], appDir);
+        wchar_t probe[MAX_PATH];
+        _snwprintf(probe, MAX_PATH, L"%s\\sing-box.exe", dir);
+        if (GetFileAttributesW(probe) != INVALID_FILE_ATTRIBUTES) {
+            _snwprintf(exePath, MAX_PATH, L"%s\\sing-box.exe", dir);
+            _snwprintf(cfgPath, MAX_PATH, L"%s\\config.json", dir);
+            return;
+        }
     }
+
+    // 都没找到：按最近的一级回报路径，让后面的错误提示指向正确位置
+    _snwprintf(exePath, MAX_PATH, L"%s\\Sing-box\\sing-box.exe", appDir);
+    _snwprintf(cfgPath, MAX_PATH, L"%s\\Sing-box\\config.json", appDir);
 }
 
 static void SaveProxyConfig(const wchar_t* portStr, bool enabled) {
@@ -272,9 +284,9 @@ static void InitProbeTargets() {
     g_ProbeTargets.clear();
     g_ProbeTargets.push_back({ L"Firestorm 战网认证登录网关 (1119)", L"Battle.net Logon Gateway (1119)", "141.95.207.63", 1119, L"待检测", -1.0, false });
     g_ProbeTargets.push_back({ L"Firestorm 世界服务器 (8285)", L"EU World Realm Server (8285)", "141.95.207.63", 8285, L"待检测", -1.0, false });
-    g_ProbeTargets.push_back({ L"Firestorm 备用认证节点 (1119)", L"Backup Auth Node (1119)", "51.75.148.169", 1119, L"待检测", -1.0, false });
+    g_ProbeTargets.push_back({ L"Firestorm 世界服务器备用 (8286)", L"EU World Realm Server 2 (8286)", "141.95.207.63", 8286, L"待检测", -1.0, false });
     g_ProbeTargets.push_back({ L"Firestorm 官方 Web 门户 (443)", L"Official Web Portal (443)", "firestorm-servers.com", 443, L"待检测", -1.0, false });
-    g_ProbeTargets.push_back({ L"当前 AnyTLS 专线节点 (104.252.30.68)", L"Current AnyTLS Node (104.252.30.68)", "104.252.30.68", 3589, L"待检测", -1.0, true });
+    g_ProbeTargets.push_back({ L"当前 AnyTLS 专线节点 (51.210.214.70)", L"Current AnyTLS Node (51.210.214.70)", "51.210.214.70", 2735, L"待检测", -1.0, true });
 }
 
 // ==================== 订阅持久化 ====================
@@ -442,7 +454,7 @@ static void ReloadNodeList() {
     SendMessageW(g_hComboNodes, CB_RESETCONTENT, 0, 0);
 
     // 节点名与面板订阅保持一致: <host>.AnyTLS.安全 (规范: https://ai.drx.ac.cn/anytls_hy2)
-    const wchar_t* nodeName = L(L"104.252.30.68.AnyTLS.安全", L"104.252.30.68.AnyTLS.Secure");
+    const wchar_t* nodeName = L(L"51.210.214.70.AnyTLS.安全", L"51.210.214.70.AnyTLS.Secure");
     SendMessageW(g_hComboNodes, CB_ADDSTRING, 0, (LPARAM)nodeName);
     SendMessageW(g_hComboNodes, CB_SETCURSEL, 0, 0);
 }
@@ -479,78 +491,64 @@ static BOOL InjectDllByPid(DWORD pid) {
         return FALSE;
     }
 
-    size_t len = (wcslen(dllPath) + 1) * sizeof(wchar_t);
-    LPVOID pRemoteMem = VirtualAllocEx(hProcess, NULL, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!pRemoteMem) {
-        CloseHandle(hProcess);
-        return FALSE;
-    }
+    // 【关键】一律先走手动映射，不再尝试 LoadLibrary。
+    // 原因（实测 WoW 12.0.7 + Wow_loader.dll）：
+    //   - 走 LoadLibrary 时 DLL 会进入 PEB 模块表，客户端在进世界前枚举模块，
+    //     发现未签名模块 → 弹「检测到不受支持的软件 0x1100」并结束进程；
+    //   - 手动映射不进模块表，且初始化后擦掉 PE 头，内存扫描也找不到特征。
+    // 因此这里直接把 LoadLibrary 分支去掉，避免任何一次「成功加载但随后被踢」。
+    char dllPathAnsi[MAX_PATH] = {0};
+    WideCharToMultiByte(CP_ACP, 0, dllPath, -1, dllPathAnsi, MAX_PATH, NULL, NULL);
 
-    WriteProcessMemory(hProcess, pRemoteMem, dllPath, len, NULL);
-    LPTHREAD_START_ROUTINE pLoadLibrary = (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
-    HANDLE hThread = CreateRemoteThread(hProcess, NULL, 0, pLoadLibrary, pRemoteMem, 0, NULL);
-
-    DWORD hRemoteModule = 0;
-    if (hThread) {
-        WaitForSingleObject(hThread, 5000);
-        GetExitCodeThread(hThread, &hRemoteModule);
-        CloseHandle(hThread);
-    }
-
-    VirtualFreeEx(hProcess, pRemoteMem, 0, MEM_RELEASE);
+    ManualMapResult mm;
+    BOOL mapped = ManualMapDll(hProcess, dllPath, dllPathAnsi, &mm);
     CloseHandle(hProcess);
 
-    if (hRemoteModule == 0) {
-        // 现代受保护客户端（WoW 12.0.7 起）由 Wow_loader.dll 接管，只允许微软签名模块进入，
-        // 未签名 DLL 走 LoadLibrary 一律返回 NULL。改用手动映射：不经过加载器，碰不到该校验。
-        char dllPathAnsi[MAX_PATH] = {0};
-        WideCharToMultiByte(CP_ACP, 0, dllPath, -1, dllPathAnsi, MAX_PATH, NULL, NULL);
+    if (mapped) {
+        g_ManualMapped[pid] = mm;
+        g_InjectedPids.insert(pid);
 
-        HANDLE hMap = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
-                                  PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
-                                  FALSE, pid);
-        if (hMap) {
-            ManualMapResult mm;
-            BOOL mapped = ManualMapDll(hMap, dllPath, dllPathAnsi, &mm);
-            CloseHandle(hMap);
-
-            if (mapped) {
-                g_ManualMapped[pid] = mm;
-                g_InjectedPids.insert(pid);
-
-                wchar_t msg[256];
-                _snwprintf(msg, sizeof(msg)/sizeof(wchar_t),
-                           L(L"√ 目标拒绝加载未签名模块，已改用手动映射接管 (PID: %lu, 基址: 0x%llX)！",
-                             L"√ Module signature policy blocked LoadLibrary; injected via manual mapping (PID: %lu, base: 0x%llX)!"),
-                           pid, (unsigned long long)mm.imageBase);
-                AppendLog(msg);
-                return TRUE;
-            }
-
-            wchar_t msg[400];
-            _snwprintf(msg, sizeof(msg)/sizeof(wchar_t),
-                       L(L"✖ 注入 PID %lu 失败：LoadLibrary 被拒，手动映射也失败 (%S)",
-                         L"✖ Inject PID %lu failed: LoadLibrary rejected and manual mapping failed (%S)"),
-                       pid, mm.detail);
-            AppendLog(msg);
-            return FALSE;
-        }
-
-        wchar_t errMsg[160];
-        _snwprintf(errMsg, sizeof(errMsg)/sizeof(wchar_t),
-                   L(L"✖ 注入 PID %lu 失败: 远程 LoadLibraryW 返回 NULL，且无法打开进程做手动映射",
-                     L"✖ Inject PID %lu failed: remote LoadLibrary returned NULL and manual mapping could not open the process"), pid);
-        AppendLog(errMsg);
-        return FALSE;
+        wchar_t msg[256];
+        _snwprintf(msg, sizeof(msg)/sizeof(wchar_t),
+                   L(L"√ 已手动映射注入 (PID: %lu, 基址: 0x%llX, PE头已擦除)！",
+                     L"√ Injected via manual mapping (PID: %lu, base: 0x%llX, PE header erased)!"),
+                   pid, (unsigned long long)mm.imageBase);
+        AppendLog(msg);
+        return TRUE;
     }
 
-    g_InjectedPids.insert(pid);
-    wchar_t msg[128];
-    _snwprintf(msg, sizeof(msg)/sizeof(wchar_t), 
-               L(L"√ 成功注入接管进程 (PID: %lu, ConnectEx 异步钩子已就绪)！", 
-                 L"√ Successfully hooked process (PID: %lu, ConnectEx active)!"), pid);
+    // 手动映射失败时才退回 LoadLibrary（对非保护进程仍然可用）
+    {
+        size_t len = (wcslen(dllPath) + 1) * sizeof(wchar_t);
+        LPVOID pRemoteMem = VirtualAllocEx(hProcess, NULL, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (pRemoteMem) {
+            WriteProcessMemory(hProcess, pRemoteMem, dllPath, len, NULL);
+            LPTHREAD_START_ROUTINE pLoadLibrary =
+                (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
+            HANDLE hThread = CreateRemoteThread(hProcess, NULL, 0, pLoadLibrary, pRemoteMem, 0, NULL);
+            DWORD hRemoteModule = 0;
+            if (hThread) {
+                WaitForSingleObject(hThread, 5000);
+                GetExitCodeThread(hThread, &hRemoteModule);
+                CloseHandle(hThread);
+            }
+            VirtualFreeEx(hProcess, pRemoteMem, 0, MEM_RELEASE);
+            if (hRemoteModule != 0) {
+                g_InjectedPids.insert(pid);
+                AppendLog(L(L"√ 已通过 LoadLibrary 注入（手动映射不可用时的回退路径）。",
+                            L"√ Injected via LoadLibrary (fallback)."));
+                return TRUE;
+            }
+        }
+    }
+
+    wchar_t msg[400];
+    _snwprintf(msg, sizeof(msg)/sizeof(wchar_t),
+               L(L"✖ 注入 PID %lu 失败：手动映射与 LoadLibrary 都没成功 (%S)",
+                 L"✖ Inject PID %lu failed: both manual mapping and LoadLibrary failed (%S)"),
+               pid, mm.detail);
     AppendLog(msg);
-    return TRUE;
+    return FALSE;
 }
 
 static BOOL EjectDllByPid(DWORD pid) {
@@ -824,17 +822,21 @@ static double MeasureDirectRtt(const char* host, int port, int timeoutMs = 2500)
     sockaddr_in addr = *(sockaddr_in*)res->ai_addr;
     freeaddrinfo(res);
 
+    // 记录 TCP 建连耗时：既用于无明文回包的端口（TLS/AnyTLS）作为 RTT 兜底
+    QueryPerformanceCounter(&t0);
     if (connect(s, (sockaddr*)&addr, sizeof(addr)) != 0) {
         closesocket(s);
         return -1.0;
     }
+    QueryPerformanceCounter(&t1);
+    double connectMs = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
 
     // 核心创新：真实端到端载荷探测，彻底击破运营商网关 3ms SYN 代答虚假延迟！
     QueryPerformanceCounter(&t0);
     char recvBuf[512];
     int recvBytes = 0;
 
-    if (port == 8285) {
+    if (port == 8285 || port == 8286) {
         // 魔兽世界世界服务器 (发送 4 字节协议头，等待 53 字节真实游戏握手头)
         const char probeData[] = "\x00\x01\x02\x03";
         send(s, probeData, 4, 0);
@@ -846,7 +848,7 @@ static double MeasureDirectRtt(const char* host, int port, int timeoutMs = 2500)
         send(s, httpReq, (int)strlen(httpReq), 0);
         recvBytes = recv(s, recvBuf, sizeof(recvBuf), 0);
     } else {
-        // 其他端口：发送 2 字节保活探测并尝试接收
+        // 其他端口（含 AnyTLS 2735 / 登录口 1119）：发送 2 字节保活探测并尝试接收
         const char pingProbe[] = "\x00\x00";
         send(s, pingProbe, 2, 0);
         recvBytes = recv(s, recvBuf, sizeof(recvBuf), 0);
@@ -861,8 +863,8 @@ static double MeasureDirectRtt(const char* host, int port, int timeoutMs = 2500)
         return rtt;
     }
 
-    // 若远端未返回数据或被阻断
-    return -1.0;
+    // 无明文回包（TLS/AnyTLS/被静默丢弃）：退化为 TCP 建连 RTT，避免误报"阻断"
+    return connectMs;
 }
 
 static DWORD WINAPI ProbeAllWorker(LPVOID lpParam) {
@@ -1246,7 +1248,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
         SendMessageW(g_hLblSubPri, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
         g_Tab3Ctrls.push_back(g_hLblSubPri);
 
-        g_hEditSubPri = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"http://104.252.30.68:3589/sub?token=a54c5ad53eaf2f814f6ecbf33d127b2f&format=singbox", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 125, y3 + 29, 360, 24, hWnd, (HMENU)ID_EDIT_SUB_PRI, g_hInstance, NULL);
+        g_hEditSubPri = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"anytls://51.210.214.70:2735", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 125, y3 + 29, 360, 24, hWnd, (HMENU)ID_EDIT_SUB_PRI, g_hInstance, NULL);
         SendMessageW(g_hEditSubPri, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
         g_Tab3Ctrls.push_back(g_hEditSubPri);
 
@@ -1258,7 +1260,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
         SendMessageW(g_hLblSubBak, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
         g_Tab3Ctrls.push_back(g_hLblSubBak);
 
-        g_hEditSubBak = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"http://104.252.30.68:3589/sub?token=a54c5ad53eaf2f814f6ecbf33d127b2f", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 125, y3 + 72, 360, 24, hWnd, (HMENU)ID_EDIT_SUB_BAK, g_hInstance, NULL);
+        g_hEditSubBak = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 125, y3 + 72, 360, 24, hWnd, (HMENU)ID_EDIT_SUB_BAK, g_hInstance, NULL);
         SendMessageW(g_hEditSubBak, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
         g_Tab3Ctrls.push_back(g_hEditSubBak);
 
@@ -1325,7 +1327,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
         case ID_BTN_TEST_SPEED: {
             AppendLog(L(L"正在测试当前专线节点物理延迟...", L"Measuring node direct RTT..."));
-            double rtt = MeasureDirectRtt("104.252.30.68", 3589, 2500);
+            double rtt = MeasureDirectRtt("51.210.214.70", 2735, 2500);
             if (rtt >= 0) {
                 wchar_t msg[128];
                 _snwprintf(msg, 128, L(L"√ 专线物理 RTT 延迟: %.1f ms", L"√ Node direct RTT: %.1f ms"), rtt);

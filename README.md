@@ -65,6 +65,56 @@ v3.1.4 的通配符已能正确选中新版客户端，但注入仍会失败。�
 
 ---
 
+### 🔧 v3.1.5 后续修复：绕过 `0x1100 检测到不受支持的软件`（2026-11-30 实测）
+
+手动映射能让 DLL 加载成功、隧道也能建立，但客户端在**进入世界前**仍会自杀退出，弹窗写明
+`0x1100 检测到不受支持的软件`，并直接列出 `hook_proxy.dll` 的绝对路径。排查结论：
+
+| 注入方式 | 是否进 PEB 模块表 | 客户端反应 |
+|---|---|---|
+| `LoadLibraryW` | 是 | 枚举到未签名模块 → `INTERNAL_ERROR 0x1100` 结束进程 |
+| 手动映射 + 擦 PE 头 | 否 | 正常，无任何提示 |
+
+崩溃报告里的硬证据（`Errors\2026-11-30_01.56.44_Crash_40908.txt`）：
+
+```text
+Exception: 0xC00000E5 (EXCEPTION_INTERNAL_ERROR) ... 0x0000000000001100
+栈：KERNELBASE(RaiseException) ← Wow_loader.dll ← KERNEL32 ← ntdll
+第 2375 行：Module [hook_proxy.dll] (284.00K)      ← 出现在模块表里
+```
+
+1. **🧹 初始化后擦除 PE 头（`c/gui/manual_map.cpp`）**
+   - `GTS_Init` 与 TLS 回调跑完后，把 `SizeOfHeaders` 那一段（DOS 头 + NT 头）整块清零，
+     内存里再搜不到 `MZ` / `PE\0\0` 特征；
+   - 失败只记日志不返回 false——擦头是加固项，不影响功能。
+2. **🚫 `InjectDllByPid` 一律先手动映射，不再优先 LoadLibrary**
+   - 原逻辑「先试 LoadLibrary，失败再手动映射」在 12.0.7 上会制造假成功：
+     只要 LoadLibrary 返回非 0，DLL 就进了模块表，随后必然被枚举并踢人；
+   - 现在把顺序倒过来：手动映射为主，仅在其失败时才回退 LoadLibrary（供非保护进程使用）。
+3. **🔬 附带三个诊断小工具（`c/tools_src/`）**
+   - `mm_inject.exe <pid> <dll> [map|loadlib]`：A/B 对比两种注入方式；
+   - `listmods.exe <pid>`：列模块表，确认目标 DLL 是否暴露；
+   - `verifymap.exe <pid> [base]`：验证 PE 头是否擦除，并全进程扫描 `MEM_PRIVATE` 可执行区里的 `MZ` 残留。
+
+实测结论（同一客户端 build 68974）：
+
+```text
+LoadLibrary  → hmodule=0x0 REJECTED；历史上强灌成功的那次，8285 连上后 15 秒崩 0x1100
+手动映射     → PE 头 MZ/PE 全部 ERASED，全进程 MZ-in-private-executable regions = 0，
+               模块表 suspicious = 0，进世界后连续在线 12+ 分钟无新崩溃文件
+```
+
+进世界后的在线证据（`Get-NetTCPConnection` + `WTF` 写入时间）：
+
+```text
+游戏进程 -> 127.0.0.1:58588   Established (2 条，持续 12+ 分钟)
+sing-box -> <NODE_IP>:<ANYTLS_PORT>  Established
+WTF\Config.wtf / Blizzard_*.lua 在进入世界那一刻被写入
+Errors 目录近 30 分钟新增崩溃文件数 = 0
+```
+
+---
+
 ### 🆕 v3.1.4 更新 (目标进程通配符匹配)
 
 游戏本体随版本更新会改名（`WoW 11.2.5 - Firestorm.exe` → `WoW 12.0.7 - Firestorm.exe`），旧版用 `_wcsicmp` 做**全名精确比对**，游戏一升级加速器就静默失效、日志只提示"未检测到进程"。
@@ -210,22 +260,25 @@ build_all.bat
 game-tcp-speed/
 ├── bin/v3.1/                         # v3.1 完整自闭环打包发布目录
 │   ├── GameTcpSpeed.exe              # 纯经典 Win32 API + GDI 主程序 (336 KB, 内存 3~5MB)
-│   ├── hook_proxy.dll                # 底层 Winsock 拦截模块 (支持 IPv6回退、就绪锁与热卸载)
-│   └── Sing-box/                     # 专线代理核心及配置
+│   ├── hook_proxy.dll                # 底层 Winsock 拦截模块 (手动映射注入 / IPv6回退 / 热卸载)
+│   ├── proxy_config.ini              # 注入时的本地代理端口与开关
+│   └── subscription.ini              # 订阅与本地端口持久化
 │
 ├── c/                                # 纯 C/C++ 底层模块与 Win32 源码
 │   ├── gui/launcher_gui.cpp          # Win32 原生双语客户端源码
+│   ├── gui/manual_map.cpp            # 手动映射注入器（含 PE 头擦除）
 │   ├── dll/hook_proxy.cpp            # MinHook 行内拦截核心源码
+│   ├── tools_src/                    # 诊断工具源码（mm_inject / listmods / verifymap）
 │   ├── minhook/                      # MinHook 依赖
 │   ├── build.bat                     # C++ 一键编译脚本 (CMake + Ninja)
 │   └── CMakeLists.txt                # CMake 构建配置文件
 │
-├── Sing-box/                         # 独立 Sing-box 核心环境与节点配置
-├── docs/                             # 测评与使用说明文档
-│   ├── 魔兽世界11.2.5与多开底层网络排查复盘.md # 底层网络死穴与多开排查技术复盘
-│   ├── 加速器效果验证.md             # 专线加速效果实测记录
-│   └── 独立sing-box使用说明.md        # 独立内核运行指导
+├── Sing-box/                         # 唯一的 Sing-box 核心与节点配置（GUI 自动向上一级查找，不再在 bin/ 下放副本）
+├── docs/                             # 技术复盘与实测记录
+│   ├── manual-map-0x1100-fix.md      # 手动映射 + 擦 PE 头修复 0x1100 的完整实测
+│   └── ...                           # 历史复盘 / 运维记录
 ├── build_all.bat                     # 一键全栈构建打包脚本 (编译并输出至 bin/v3.1)
+├── 启动加速器.bat                    # 双击启动 GUI
 ├── README.md                         # 本文档
 └── setupAnytls.md                    # AnyTLS 服务端部署参考
 ```
@@ -248,6 +301,7 @@ Conventional accelerators rely on TUN/TAP virtual network adapters to hijack def
 - **No Thread Freezing (`MINHOOK_NO_FREEZE`, v3.1.5)**: vendored MinHook no longer suspends every thread when patching - the freeze dead-locked the injector inside protected processes.
 - **Wildcard Target Matching (v3.1.4)**: The target process now supports case-insensitive `*` wildcards via `WildcardMatchI()`. The default `WoW*Firestorm*.exe` keeps working across game client renames (11.2.5 / 12.0.7 / 12.0.8 / 12.1.x) without recompiling, while `FirestormLauncher.exe` / `FirestormAgent.exe` are never mis-targeted.
 - **Diagnosable Misses (v3.1.4)**: When zero processes match, the log echoes the active pattern and reminds the user that `*` is supported, instead of a bare "no running game found".
+- **`0x1100` Detection Bypass (follow-up to v3.1.5)**: `LoadLibrary` injection puts the DLL into the PEB module list, which is exactly what the new client enumerates before entering the world — it then aborts with `0x1100 Unsupported software`. The injector now always manual-maps first (LoadLibrary only as a fallback) and wipes the PE headers right after `GTS_Init`, so the image leaves no `MZ` / `PE\0\0` signature in private executable memory. Verified on build 68974: module list clean, `MZ-in-private-executable regions = 0`, 12+ minutes in-world with zero new crash files.
 
 - **Unload-Time Crash Immunity (v3.1.3)**: The injected module is pinned to prevent premature `FreeLibrary`, and a drain barrier quiesces every in-flight `connect` call before original bytes are restored, eliminating `ERROR #132` crashes on live unhook. Drain duration is written to the log for field diagnosis.
 - **Minimal Pure Hook Architecture (v3.1.2)**: Hooks **only** `connect` and `WSAConnect`. Auxiliary hooks (`closesocket`, `ioctlsocket`, `WSAEventSelect`, `WSAAsyncSelect`), socket context maps and cross-thread locks are removed entirely — socket lifecycles flow 100% through native Windows code.

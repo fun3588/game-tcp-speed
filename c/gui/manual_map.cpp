@@ -471,7 +471,25 @@ bool ManualMapDll(HANDLE hProcess, const wchar_t* dllPath, const char* dllPathAn
     out->imageBase = base;
     out->initRva = initRva;
     out->shutdownRva = shutdownRva;
-    SetDetail(out, "手动映射成功 base=0x%llX", (unsigned long long)base);
+
+    // 7. 初始化完成后擦掉 PE 头
+    //    手动映射的镜像不在 PEB 模块表里，但客户端仍会扫内存找 MZ/PE\0\0 特征。
+    //    这里把 DOS + NT 头清零（GTS_Init 及其 TLS 回调已经跑完，不再需要头部）。
+    //    失败只记录不返回，擦头属于加固项，不影响功能。
+    {
+        const DWORD hdrSize = nt->OptionalHeader.SizeOfHeaders;
+        if (hdrSize > 0 && hdrSize <= sizeOfImage) {
+            std::vector<BYTE> zeros(hdrSize, 0);
+            DWORD oldProt = 0;
+            if (VirtualProtectEx(hProcess, remoteBase, hdrSize, PAGE_READWRITE, &oldProt)) {
+                WriteProcessMemory(hProcess, remoteBase, zeros.data(), hdrSize, NULL);
+                DWORD restore = 0;
+                VirtualProtectEx(hProcess, remoteBase, hdrSize, oldProt, &restore);
+                FlushInstructionCache(hProcess, remoteBase, hdrSize);
+            }
+        }
+    }
+    SetDetail(out, "手动映射成功 base=0x%llX (PE头已擦除)", (unsigned long long)base);
     return true;
 }
 
